@@ -67,10 +67,11 @@ let favPicking = false;   // True while the favorites grid is open.
 let autoNo     = 0;       // Number of battles decided automatically (favorite vs not favorite) so far.
 let autoNoPrev = 0;
 let prevSet    = false;   // True once there is a snapshot to undo to.
+let topCap     = null;    // Top 10 with fewer favorites than 10: how many non-favorites are still needed to complete the 10 (null: not used).
 const modeNames = { full: 'Full ranking', top10: 'Top 10' };
 const modeInfo  = {
   full:  'Sort every song, two at a time. You can mark favorites first, so they end up above the rest.',
-  top10: 'Mark your favorites, then sort only those two at a time and see your Top 10.'
+  top10: 'Mark your favorites, sort them two at a time, and see your Top 10. If you mark fewer than 10, the rest of the Top 10 is completed from the others (mark at least 5; 10 is ideal).'
 };
 
 function init() {
@@ -107,7 +108,7 @@ function init() {
 
   /** Define keyboard controls (up/down/left/right vimlike k/j/h/l). */
   document.addEventListener('keypress', (ev) => {
-    if (favPicking) return;
+    if (favPicking || (ev.target && ev.target.isContentEditable)) return;   // Not while typing a title.
     /** If sorting is in progress. */
     if (timestamp && !timeTaken && !loading && choices.length === battleNo - 1) {
       switch(ev.key) {
@@ -233,7 +234,20 @@ function start() {
 
   characterData.forEach(char => char.isFav = false);
   characterDataToSort.forEach((char, idx) => char.isFav = favStr[idx] === '1');
-  if (sortMode === 'top10') characterDataToSort = characterDataToSort.filter(char => char.isFav);
+  /**
+   * Top 10: with 10 or more favorites, only the favorites are sorted. With fewer, everyone is in the list, but a favorite always
+   * beats a non-favorite (not asked), and each merged list only keeps its favorites and the best (topCap) of the rest, so what is
+   * below the Top 10 is never sorted.
+   */
+  topCap = null;
+  if (sortMode === 'top10') {
+    const favs = characterDataToSort.filter(char => char.isFav).length;
+    if (favs >= Math.min(10, characterDataToSort.length)) {
+      characterDataToSort = characterDataToSort.filter(char => char.isFav);
+    } else {
+      topCap = Math.min(10, characterDataToSort.length) - favs;
+    }
+  }
 
   /** Shuffle character array with timestamp seed. */
   timestamp = timestamp || new Date().getTime();
@@ -436,14 +450,14 @@ function favShow() {
 
 /** Minimum number of favorites to continue. */
 function favMin() {
-  return sortMode === 'top10' ? Math.min(10, characterDataToSort.length) : 1;
+  return sortMode === 'top10' ? Math.min(5, characterDataToSort.length) : 1;
 }
 
 /** Updates the counter and the Continue button of the favorites grid. */
 function favCount() {
   const count = document.querySelectorAll('.favgrid .card.marked').length;
   const hint  = sortMode === 'top10'
-    ? `Tap the songs you like most. About 15 works well, at least ${favMin()}.`
+    ? `Tap the songs you like most: at least ${favMin()}, 10 is ideal, and 15 or more is fine. If you pick fewer than 10, the rest of your Top 10 is completed from the others.`
     : 'Tap the songs you like most, or press Skip. Favorites are ranked above the rest and never compared with a song that isn\'t one.';
   document.querySelector('.favhint').textContent = `${hint} Selected: ${count}`;
   document.querySelector('.favdone.button').classList.toggle('disabled', count < favMin());
@@ -607,6 +621,19 @@ function pick(sortType, auto = false) {
   const leftListLen = sortedIndexList[leftIndex].length;
   const rightListLen = sortedIndexList[rightIndex].length;
 
+  /** Top 10 with fewer favorites: once the favorites and the needed non-favorites are in the record, the rest of this merge is not needed. */
+  if (topCap !== null && !(leftInnerIndex === leftListLen && rightInnerIndex === rightListLen)) {
+    const isFav = idx => characterDataToSort[idx].isFav;
+    let nonFavs = 0;
+    for (let i = 0; i < pointer; i++) { if (!isFav(recordDataList[i])) nonFavs++; }
+    const favLeft = sortedIndexList[leftIndex].slice(leftInnerIndex).some(isFav) || sortedIndexList[rightIndex].slice(rightInnerIndex).some(isFav);
+    if (nonFavs >= topCap && !favLeft) {
+      sortedNo += leftListLen + rightListLen - pointer;   // Counted as sorted, for the progress bar.
+      leftInnerIndex  = leftListLen;
+      rightInnerIndex = rightListLen;
+    }
+  }
+
   if (leftInnerIndex < leftListLen && rightInnerIndex === rightListLen) {
     while (leftInnerIndex < leftListLen) {
       recordData('left');
@@ -624,9 +651,20 @@ function pick(sortType, auto = false) {
    * (unsorted) parent with a sorted version. Purge the record afterwards.
    */
   if (leftInnerIndex === leftListLen && rightInnerIndex === rightListLen) {
-    for (let i = 0; i < leftListLen + rightListLen; i++) {
+    /** Normally all are kept. With topCap, only the favorites (they are first) and the first topCap of the rest. */
+    let kept = pointer;
+    if (topCap !== null) {
+      let nonFavs = 0;
+      kept = 0;
+      for (let i = 0; i < pointer; i++) {
+        if (characterDataToSort[recordDataList[i]].isFav) { kept = i + 1; }
+        else if (nonFavs < topCap) { nonFavs++; kept = i + 1; }
+      }
+    }
+    for (let i = 0; i < kept; i++) {
       sortedIndexList[parentIndexList[leftIndex]][i] = recordDataList[i];
     }
+    sortedIndexList[parentIndexList[leftIndex]].length = kept;
     sortedIndexList.pop();
     sortedIndexList.pop();
     leftIndex = leftIndex - 2;
@@ -700,7 +738,7 @@ function result() {
   document.querySelector('.info').style.display = 'none';
 
   const limit = sortMode === 'full' ? characterDataToSort.length : Math.min(10, sortedIndexList[0].length);
-  const header = `<div class="result head">${sortMode === 'full' ? 'My Ranking' : 'My Top 10'}</div>`;
+  const header = `<div class="result head" contenteditable="true" spellcheck="false" title="Click to edit the title">${sortMode === 'full' ? 'My Ranking' : `My Top ${limit}`}</div>`;
   const timeStr = `This sorter was completed on ${new Date(timestamp + timeTaken).toString()} and took ${msToReadableTime(timeTaken)}. <a href="${location.protocol}//${sorterURL}">Do another sorter?</a>`;
   const res = (char, num) => {
     return `<div class="result"><div class="left">${num}</div><div class="right"><span>${char.romaji}</span>${char.romaji !== char.name ? `<span class="jp">${char.name}</span>` : ''}<span class="album">${char.album}</span></div></div>`;
@@ -716,6 +754,7 @@ function result() {
   resultTable.innerHTML = header;
   resultTable.style.gridTemplateRows = `repeat(${Math.ceil(limit / 2) + 1}, auto)`;
   timeElem.innerHTML = timeStr;
+  makeTitleEditable();
 
   characterDataToSort.slice(0, limit).forEach((val, idx) => {
     const characterIndex = finalSortedIndexes[idx];
@@ -732,6 +771,19 @@ function result() {
       }
     }
   });
+}
+
+/** The title of the result can be edited by the user (it is what the image shows). Enter ends the edit, and pasting keeps only the text. */
+function makeTitleEditable() {
+  const title = document.querySelector('.results .result.head');
+  if (!title) return;
+  title.addEventListener('keydown', ev => { if (ev.key === 'Enter') { ev.preventDefault(); title.blur(); } });
+  title.addEventListener('paste', ev => {
+    ev.preventDefault();
+    document.execCommand('insertText', false, (ev.clipboardData || window.clipboardData).getData('text').replace(/\s+/g, ' '));
+  });
+  title.addEventListener('blur', () => { if (!title.textContent.trim()) title.textContent = title.dataset.default || 'My List'; });
+  title.dataset.default = title.textContent;
 }
 
 /** Undo previous choice. */
@@ -803,7 +855,9 @@ function clearProgress() {
 function generateImage() {
   const timeFinished = timestamp + timeTaken;
   const tzoffset = (new Date()).getTimezoneOffset() * 60000;
-  const filename = 'sort-' + (new Date(timeFinished - tzoffset)).toISOString().slice(0, -5).replace('T', '(') + ').png';
+  const titleText = (document.querySelector('.results .result.head') || {}).textContent || 'sort';
+  const filename = titleText.replace(/[\\/:*?"<>|]+/g, '').trim() + '-' + (new Date(timeFinished - tzoffset)).toISOString().slice(0, -5).replace('T', '(') + ').png';
+  if (document.activeElement) document.activeElement.blur();
 
   html2canvas(document.querySelector('.results'), { scale: 2 }).then(canvas => {
     const dataURL = canvas.toDataURL();
@@ -812,12 +866,13 @@ function generateImage() {
 
     imgButton.removeEventListener('click', generateImage);
     imgButton.innerHTML = '';
-    imgButton.insertAdjacentHTML('beforeend', `<a href="${dataURL}" download="${filename}">Download Image</a><br><br>`);
+    imgButton.insertAdjacentHTML('beforeend', `<a href="${dataURL}" download="${filename}">Download again</a><br><br>`);
+    imgButton.querySelector('a').click();   // Downloads it right away. The link stays in case the browser blocks it.
 
     resetButton.insertAdjacentText('beforeend', 'Reset');
     resetButton.addEventListener('click', (event) => {
       imgButton.addEventListener('click', generateImage);
-      imgButton.innerHTML = 'Generate Image';
+      imgButton.innerHTML = 'Generate & Download Image';
       event.stopPropagation();
     });
     imgButton.insertAdjacentElement('beforeend', resetButton);
@@ -880,13 +935,13 @@ function populateOptions() {
     if ('sub' in opt) {
       optList.insertAdjacentHTML('beforeend', optInsertLarge(opt.name, opt.key, opt.tooltip, opt.checked));
       /** Suboptions are grouped by release type in collapsible sections. The indexes stay the same. */
-      [['single', 'Singles'], ['album', 'Albums']].forEach(([type, title]) => {
+      [['single', 'Singles'], ['album', 'Albums'], ['collab', 'Collaborations']].forEach(([type, title]) => {
         const subs = opt.sub.map((subopt, subindex) => ({ subopt, subindex })).filter(sub => (sub.subopt.type || 'single') === type);
         if (!subs.length) return;
         optList.insertAdjacentHTML('beforeend', `<details class="subgroup"><summary>${title} (${subs.length})</summary><div class="suboptions"></div></details>`);
         const subList = optList.lastElementChild.querySelector('.suboptions');
         subs.forEach(({ subopt, subindex }) => {
-          subList.insertAdjacentHTML('beforeend', optInsert(subopt.name, `${opt.key}-${subindex}`, subopt.tooltip, subopt.checked, opt.checked === false));
+          subList.insertAdjacentHTML('beforeend', optInsert(subopt.name, `${opt.key}-${subindex}`, subopt.tooltip, subopt.checked, opt.checked === false || subopt.disabled === true));
         });
       });
       optList.insertAdjacentHTML('beforeend', '<hr>');
@@ -895,6 +950,7 @@ function populateOptions() {
 
       groupbox.parentElement.addEventListener('click', () => {
         opt.sub.forEach((subopt, subindex) => {
+          if (subopt.disabled) return;   // Not selectable releases (no songs yet) stay as they are.
           document.getElementById(`cb-${opt.key}-${subindex}`).disabled = !groupbox.checked;
           if (groupbox.checked) { document.getElementById(`cb-${opt.key}-${subindex}`).checked = true; }
         });
